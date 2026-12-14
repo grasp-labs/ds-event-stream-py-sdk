@@ -50,7 +50,7 @@ class EventStream(Serializable):
     event_source_uri: str | None = None
     affected_entity_uri: str | None = None
     message: str | None = None
-    payload: dict[str, Any] | None = None
+    payload: Any = None
     payload_uri: str | None = None
     context: dict[str, Any] | None = None
     context_uri: str | None = None
