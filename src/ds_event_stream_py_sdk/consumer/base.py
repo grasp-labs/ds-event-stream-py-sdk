@@ -248,6 +248,8 @@ class KafkaConsumer:
                 except KeyboardInterrupt:
                     logger.debug("Received interrupt signal, stopping consumer")
                     break
+                except DeserializationError:
+                    continue
                 except Exception as exc:
                     logger.error(
                         "Error processing message",
@@ -320,10 +322,14 @@ class KafkaConsumer:
             logger.error(
                 "Failed to deserialize message",
                 extra={
+                    "topic": msg.topic(),
+                    "partition": msg.partition(),
+                    "offset": msg.offset(),
                     "error": {
                         "code": "DS_KAFKA_CONSUMER_ERROR",
                         "type": type(exc).__name__,
                         "message": str(exc),
+                        "details": exc.details,
                         "traceback": traceback.format_exc(),
                     },
                 },

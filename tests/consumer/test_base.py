@@ -12,6 +12,7 @@ from __future__ import annotations
 import importlib
 import json
 from typing import Any
+from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
@@ -539,3 +540,119 @@ def test_start_catches_exception_in_process_message(monkeypatch: pytest.MonkeyPa
     consumer.start()
     assert consumer.consumer is not None
     assert getattr(consumer.consumer, "closed", False) is True
+
+
+def test_process_message_preserves_list_payload() -> None:
+    """
+    Verify a Kafka message with a list of 18-key dicts in ``payload`` invokes the
+    topic handler with the exact list intact.
+
+    Returns:
+        None.
+    """
+
+    consumer = KafkaConsumer(bootstrap_servers=BOOTSTRAP_SERVERS, topics=["events"])
+    received: list[EventStream] = []
+
+    def handler(message: EventStream) -> None:
+        received.append(message)
+
+    consumer.add_message_handler("events", handler)
+
+    list_payload = [{f"k{i}": i for i in range(1, 19)}]
+    raw_event = {
+        "id": str(uuid4()),
+        "session_id": str(uuid4()),
+        "tenant_id": str(uuid4()),
+        "event_type": "test.event",
+        "event_source": "unit-test",
+        "created_by": "pytest",
+        "payload": list_payload,
+    }
+    msg = _FakeMessage(
+        topic="events",
+        partition=2,
+        offset=42,
+        value=json.dumps(raw_event).encode("utf-8"),
+    )
+
+    consumer._process_message(msg)
+
+    assert len(received) == 1
+    assert received[0].payload == list_payload
+    assert isinstance(received[0].payload, list)
+
+
+def test_process_message_logs_context_and_details_on_deserialization_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verify deserialization failures log topic, partition, offset, and error details.
+
+    Returns:
+        None.
+    """
+
+    logger = MagicMock()
+    monkeypatch.setattr(consumer_base, "logger", logger)
+
+    consumer = KafkaConsumer(bootstrap_servers=BOOTSTRAP_SERVERS, topics=["events"])
+    msg = _FakeMessage(topic="events", partition=3, offset=99, value=None)
+
+    with pytest.raises(DeserializationError):
+        consumer._process_message(msg)
+
+    logger.error.assert_called_once()
+    call_extra = logger.error.call_args.kwargs["extra"]
+    assert call_extra["topic"] == "events"
+    assert call_extra["partition"] == 3
+    assert call_extra["offset"] == 99
+    assert call_extra["error"]["details"] == {
+        "topic": "events",
+        "partition": 3,
+        "offset": 99,
+        "reason": "Message value was None",
+    }
+
+
+def test_start_does_not_duplicate_deserialization_error_log(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verify ``start`` handles ``DeserializationError`` without logging it a second time.
+
+    Returns:
+        None.
+    """
+
+    logger = MagicMock()
+    monkeypatch.setattr(consumer_base, "logger", logger)
+
+    consumer = KafkaConsumer(bootstrap_servers=BOOTSTRAP_SERVERS, topics=["events"])
+
+    class _FakeKafkaClient:
+        def __init__(self, _config: dict[str, Any]) -> None:
+            self.closed = False
+
+        def subscribe(self, _topics: list[str], on_assign: Any, on_revoke: Any) -> None:
+            on_assign(self, partitions=[0])
+            on_revoke(self, partitions=[0])
+
+        def poll(self, timeout: float) -> Any:
+            del timeout
+            consumer.running = False
+            return _FakeMessage(topic="events", partition=1, offset=7, value=None)
+
+        def close(self) -> None:
+            self.closed = True
+
+        def memberid(self) -> str:
+            return "member-1"
+
+    monkeypatch.setattr(consumer_base, "Consumer", _FakeKafkaClient)
+
+    consumer.start()
+    assert consumer.consumer is not None
+    assert getattr(consumer.consumer, "closed", False) is True
+    assert logger.error.call_count == 1
+    assert logger.error.call_args.args[0] == "Failed to deserialize message"
